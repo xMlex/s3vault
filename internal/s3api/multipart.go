@@ -188,6 +188,10 @@ func (a *API) handleUploadPart(w http.ResponseWriter, r *http.Request, vr *awsig
 		return
 	}
 
+	// The lookup pinned the session; the body read below takes its own nested
+	// pin inside spoolPart.
+	defer s.End()
+
 	number, err := strconv.Atoi(q.Get("partNumber"))
 	if err != nil || number < 1 || number > maxParts {
 		a.metric(op, "error")
@@ -246,15 +250,11 @@ func (a *API) handleUploadPart(w http.ResponseWriter, r *http.Request, vr *awsig
 // connection, cancelled request, signature error) must leave the accepted bytes
 // and their record exactly as they were.
 func (a *API) spoolPart(s *sessions.Session, number int, body io.Reader) (string, error) {
-	// Stamped before the body is consumed, not only by publishPart at the end. A
-	// session carries the stamp of its CreateMultipartUpload (or of its last
-	// finished part) for the whole of a slow write, so a sweeper running in
-	// between would treat a live upload as idle: it drops the session and
-	// RemoveAlls the directory out from under the open file, and the client is
-	// told 200 with an ETag for bytes that have just been deleted, only to get
-	// NoSuchUpload on Complete. An upload in progress is not an idle session,
-	// whichever side of the write we happen to be on.
-	s.Touch()
+	// Pins the session for the whole body read, not only by stamping it at the
+	// end: a sweeper running in between must not treat a live upload as idle or
+	// evict it to satisfy the session count.
+	s.Begin()
+	defer s.End()
 
 	// The part number was validated against 1..maxParts by the caller and is
 	// formatted as %05d, so it cannot escape session.dir. gosec's taint analysis
@@ -431,6 +431,11 @@ func (a *API) handleCompleteMultipartUpload(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
+
+	// The lookup pinned the session for the whole assembly and the upload that
+	// follows; a sweeper must not remove the directory while either is in
+	// flight.
+	defer s.End()
 
 	arch, err := sc.archiveFor(r.Context())
 	if err != nil {

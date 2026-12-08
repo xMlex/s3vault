@@ -225,6 +225,10 @@ func newArchiveCmd(state *runState) *cobra.Command {
 			if workers > 0 {
 				cfg.Archive.Workers = workers
 			}
+
+			if err := cfg.CheckScanRoot(args[0]); err != nil {
+				return err
+			}
 			d, err := period.Parse(cfg.Archive.OlderThan)
 			if err != nil {
 				return err
@@ -335,6 +339,10 @@ func newUploadCmd(state *runState) *cobra.Command {
 			}
 			if cmd.Flags().Changed("bucket") {
 				cfg.S3.Bucket = bucket
+			}
+
+			if err := cfg.CheckScanRoot(args[0]); err != nil {
+				return err
 			}
 			abs, err := filepath.Abs(args[0])
 			if err != nil {

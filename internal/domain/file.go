@@ -8,6 +8,14 @@ type FileInfo struct {
 	RelPath string
 	Size    int64
 	ModTime time.Time
+	// Version identifies the on-disk version the snapshot was taken from. It is
+	// zero for synthetic files (the facade's spooled request body), where no
+	// local source is ever deleted.
+	Version FileVersion
+	// SymlinkPath is the symlink the entry was reached through, when
+	// archive.follow_symlinks is on. The delete flags own the link, never the
+	// target AbsPath points at.
+	SymlinkPath string
 }
 
 // FileVersion identifies one on-disk version of an object file. Size and

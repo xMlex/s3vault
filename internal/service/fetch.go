@@ -468,6 +468,13 @@ func (f *Fetch) statByMaterialize(ctx context.Context, key string, remote domain
 
 	if st, statErr := os.Stat(cached.Path); statErr == nil {
 		cached.Size = st.Size()
+	} else {
+		// The entry vanished between Materialize and this stat (evicted by LRU
+		// pressure). Reporting size 0 would advertise Content-Length: 0 for a
+		// non-empty object; fail the HEAD instead.
+		cached.Release()
+
+		return CachedPlaintext{}, fmt.Errorf("stat materialized %s: %w", key, statErr)
 	}
 
 	// Stat serves no body, so there is nothing to pin: the background refresh
@@ -847,6 +854,10 @@ func (f *Fetch) materializeSync(ctx context.Context, key string, id port.CacheID
 		return CachedPlaintext{}, err
 	}
 	if !remote.Exists {
+		// The object is gone. Keeping the entry would serve a deleted object
+		// from the cache until the hard TTL.
+		_ = f.cache.Remove(ctx, id)
+
 		return CachedPlaintext{}, domain.ErrNotFound
 	}
 	if cacheStillValid(cached, remote) {
@@ -1021,7 +1032,13 @@ func (f *Fetch) revalidate(ctx context.Context, key string, id port.CacheID) err
 		return err
 	}
 	if !remote.Exists {
-		return nil
+		// A background refresh found the object deleted. Drop the entry instead
+		// of leaving a resurrected plaintext in the cache until the hard TTL.
+		if removeErr := f.cache.Remove(ctx, id); removeErr != nil {
+			return removeErr
+		}
+
+		return domain.ErrNotFound
 	}
 	if cacheStillValid(cached, remote) {
 		return f.cache.MarkValidated(ctx, id, entryMetaFromRemote(remote))

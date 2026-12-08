@@ -7,12 +7,8 @@ import (
 )
 
 // FileVersionOf captures the identity a cache entry must match to be considered
-// fresh. Size and mtime alone cannot tell a rewritten file from an unchanged
-// one when a sync tool preserves timestamps, so the platform-specific part adds
-// the inode change time and the file identity.
+// fresh. It is the domain-wide version used by the delete guards as well, so one
+// definition decides what "the same file" means everywhere.
 func FileVersionOf(fi fs.FileInfo) domain.FileVersion {
-	v := domain.FileVersion{Size: fi.Size(), ModTime: fi.ModTime()}
-	applyFileChangeInfo(fi, &v)
-
-	return v
+	return domain.VersionOf(fi)
 }

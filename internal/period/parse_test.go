@@ -27,6 +27,9 @@ func TestParse(t *testing.T) {
 		{name: "empty", input: "", wantErr: true},
 		{name: "garbage", input: "old", wantErr: true},
 		{name: "negative", input: "-7d", wantErr: true},
+		{name: "negative go duration", input: "-1h", wantErr: true},
+		{name: "overflowing weeks", input: "1000000w", wantErr: true},
+		{name: "overflow boundary", input: "106751.99116730064d", wantErr: true},
 	}
 
 	for _, tt := range tests {

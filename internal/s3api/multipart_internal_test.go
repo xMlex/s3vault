@@ -358,3 +358,89 @@ func sha256hex(s string) string {
 
 	return hex.EncodeToString(sum[:])
 }
+
+// max_sessions is a spool-space guard, not a licence to delete an upload that is
+// being written. LRU eviction used to pick a session whose part was in flight,
+// remove its directory, and leave the client with NoSuchUpload on Complete.
+func TestSweepMaxSessionsDoesNotEvictPinnedUpload(t *testing.T) {
+	t.Parallel()
+
+	reg := newTestRegistry(t)
+	api := &API{mpSess: reg, mpTTL: time.Hour}
+
+	victim, err := reg.Create("AKIA", "k")
+	require.NoError(t, err)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+
+	body := io.MultiReader(
+		strings.NewReader("head"),
+		readerFunc(func([]byte) (int, error) {
+			close(entered)
+			<-release
+
+			return 0, io.EOF
+		}),
+	)
+
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := api.spoolPart(victim, 1, body)
+
+		done <- err
+	}()
+
+	<-entered
+
+	// Two sessions created after the in-flight one is stamped are more recent,
+	// so without a pin the LRU victim is exactly the live upload.
+	time.Sleep(10 * time.Millisecond)
+
+	_, err = reg.Create("AKIA", "k")
+	require.NoError(t, err)
+
+	_, err = reg.Create("AKIA", "k")
+	require.NoError(t, err)
+
+	removed := reg.SweepExpired(time.Hour, 2)
+	assert.Equal(t, 1, removed, "the over-limit sweep must pick an idle session")
+
+	live, err := reg.Get(victim.UploadID, "AKIA", "k")
+	require.NoError(t, err, "an upload in progress must survive the session limit")
+	assert.Same(t, victim, live)
+
+	close(release)
+	require.NoError(t, <-done)
+
+	_, err = os.Stat(victim.PartPath(1))
+	require.NoError(t, err, "the accepted part must still be on disk")
+}
+
+// The pin must be taken by the registry lookup itself. A sweeper that runs
+// between the lookup and the first byte of a part must not be able to evict the
+// session, even when its idle clock has just expired.
+func TestAcquiredSessionSurvivesSweep(t *testing.T) {
+	t.Parallel()
+
+	reg := newTestRegistry(t)
+	api := &API{mpSess: reg, mpTTL: time.Hour}
+
+	s, err := reg.Create("AKIA", "k")
+	require.NoError(t, err)
+
+	live, err := reg.GetForWrite(s.UploadID, "AKIA", "", "k", 0, "", "", "")
+	require.NoError(t, err)
+
+	defer live.End()
+
+	live.Mu.Lock()
+	live.TouchedAt = time.Now().Add(-2 * time.Hour)
+	live.Mu.Unlock()
+
+	assert.Zero(t, reg.SweepExpired(time.Hour, 64), "a pinned session is not idle")
+
+	_, err = api.spoolPart(live, 1, strings.NewReader("data"))
+	require.NoError(t, err)
+}

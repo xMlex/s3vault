@@ -292,6 +292,12 @@ func (a *Archive) handle(ctx context.Context, opts ArchiveOptions, info domain.F
 
 // maybeDeleteLocal removes the source file when the matching delete flag is set.
 // ActionSkip (identical remote) → DeleteIfExists; ActionUpload → DeleteAfterUpload.
+//
+// The snapshot the decision was made from is re-checked first. The hash and the
+// remote identity are read before the network round trip, so without this guard
+// a file rewritten in that window would be deleted although the only copy of the
+// new bytes is local (and the remote still holds the old version). With
+// follow_symlinks the unlink targets the link, never the file it points at.
 func (a *Archive) maybeDeleteLocal(opts ArchiveOptions, info domain.FileInfo, action identity.Action) error {
 	switch {
 	case action == identity.ActionUpload && opts.DeleteAfterUpload:
@@ -299,8 +305,52 @@ func (a *Archive) maybeDeleteLocal(opts ArchiveOptions, info domain.FileInfo, ac
 	default:
 		return nil
 	}
-	if err := os.Remove(info.AbsPath); err != nil {
+
+	if err := ensureUnchanged(info); err != nil {
+		return err
+	}
+
+	path := info.AbsPath
+	if info.SymlinkPath != "" {
+		// The target was checked above; the link itself can still have been
+		// replaced (by a regular file, say) in the same window. Only unlink it
+		// while it is still the symlink the scan reported.
+		st, err := os.Lstat(info.SymlinkPath)
+		if err != nil {
+			return fmt.Errorf("delete local symlink: %w", err)
+		}
+
+		if st.Mode()&os.ModeSymlink == 0 {
+			return fmt.Errorf("%s is no longer a symlink; not deleting it", info.SymlinkPath)
+		}
+
+		path = info.SymlinkPath
+	}
+
+	if err := os.Remove(path); err != nil {
 		return fmt.Errorf("delete local file: %w", err)
+	}
+
+	return nil
+}
+
+// ensureUnchanged re-stats the source and compares the full file version with
+// the snapshot the upload decision was built from. Size and mtime alone would
+// miss a same-size rewrite that preserved the timestamp; the change time and
+// inode identity catch it. A zero version means the snapshot came from a
+// synthetic file (the facade's spool), which no delete flag ever addresses.
+func ensureUnchanged(info domain.FileInfo) error {
+	if info.Version.ModTime.IsZero() {
+		return nil
+	}
+
+	st, err := os.Stat(info.AbsPath)
+	if err != nil {
+		return fmt.Errorf("delete local file: %w", err)
+	}
+
+	if got := domain.VersionOf(st); !got.Equal(info.Version) {
+		return fmt.Errorf("source changed after it was archived; not deleting %s", info.AbsPath)
 	}
 	return nil
 }
@@ -422,8 +472,11 @@ func (a *Archive) upload(ctx context.Context, key string, info domain.FileInfo, 
 	// and let --delete-if-exists remove the only good copy (problems.md D8).
 	if got := digest.hex(); digest.n != info.Size || got != sum {
 		// The object that was just written describes bytes it does not contain:
-		// drop it rather than leave a lying entry for the next Decide/GET.
-		_ = a.store.Delete(ctx, key)
+		// drop it rather than leave a lying entry for the next Decide/GET. The
+		// drop is conditional: another writer may have replaced the key with a
+		// good object while this upload was failing, and an unconditional
+		// Delete would destroy that writer's data.
+		a.dropLyingObject(ctx, key, sum)
 
 		return fmt.Errorf("source changed during upload: declared %d bytes sha256 %s, streamed %d bytes sha256 %s",
 			info.Size, sum, digest.n, got)
@@ -432,6 +485,34 @@ func (a *Archive) upload(ctx context.Context, key string, info domain.FileInfo, 
 	a.metrics.ObserveUpload(time.Since(started), info.Size)
 
 	return nil
+}
+
+// dropLyingObject removes the object this upload just committed when its header
+// declares the digest of the snapshot it was supposed to contain. It does not
+// delete when the object's identity differs: that object belongs to another
+// writer that won the race, and removing it would be data loss rather than
+// cleanup. An unknown identity is left in place for the same reason.
+func (a *Archive) dropLyingObject(ctx context.Context, key, declared string) {
+	remote, err := identity.ResolveRemote(ctx, a.store, key)
+	if err != nil {
+		a.logger.Warn("failed upload left an object that could not be identified",
+			slog.String("op", "archive"), slog.String("key", key), slog.Any("err", err))
+
+		return
+	}
+
+	if !remote.Exists || remote.SHA256 == "" || remote.SHA256 != declared {
+		a.logger.Warn("failed upload left an object written by another process; not deleting it",
+			slog.String("op", "archive"), slog.String("key", key),
+			slog.String("declared", declared), slog.String("found", remote.SHA256))
+
+		return
+	}
+
+	if err := a.store.Delete(ctx, key); err != nil {
+		a.logger.Warn("failed upload could not drop its object",
+			slog.String("op", "archive"), slog.String("key", key), slog.Any("err", err))
+	}
 }
 
 // digestReader hashes and counts the plaintext as the encryptor pulls it, so

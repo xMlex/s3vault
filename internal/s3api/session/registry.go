@@ -51,6 +51,11 @@ type Session struct {
 	Parts              map[int]Part
 	Dir                string
 	Bytes              int64
+	// pins counts operations that are actively reading or writing this
+	// session's files (an UploadPart body, a Complete assembly). The sweeper
+	// must never remove a pinned session, even when the count limit is
+	// exceeded: doing so deletes accepted parts out from under the client.
+	pins int
 }
 
 // PartPath is the on-disk name of a part. The number is the file name, so
@@ -77,6 +82,30 @@ func (s *Session) PartNumbers() []int {
 func (s *Session) Touch() {
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
+
+	s.TouchedAt = time.Now()
+}
+
+// Begin pins the session for the duration of one operation that touches its
+// files. It also stamps the session active, so a TTL sweep cannot consider it
+// idle while the operation runs.
+func (s *Session) Begin() {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+
+	s.pins++
+	s.TouchedAt = time.Now()
+}
+
+// End releases a pin taken by Begin and stamps the session active, so the idle
+// clock starts when the operation finished, not when it started.
+func (s *Session) End() {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+
+	if s.pins > 0 {
+		s.pins--
+	}
 
 	s.TouchedAt = time.Now()
 }
@@ -230,25 +259,45 @@ func (reg *Registry) Get(uploadID, accessKeyID, backendKey string) (*Session, er
 // GetForWrite checks ownership, the object key the upload was created for, and
 // the policy snapshot: user id, transparent prefix, profile fingerprint and
 // destination fingerprint.
+//
+// The returned session is pinned under the registry lock, so a sweeper cannot
+// remove it between the lookup and the operation that uses its files. The caller
+// must call End when done.
 func (reg *Registry) GetForWrite(uploadID, accessKeyID, clientKey, backendKey string,
 	userID int64, prefix, profileFP, targetFP string,
 ) (*Session, error) {
-	s, err := reg.lookup(uploadID)
-	if err != nil {
-		return nil, err
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+
+	s, ok := reg.sessions[uploadID]
+	if !ok {
+		return nil, os.ErrNotExist
 	}
 
-	if s.AccessKeyID != accessKeyID ||
-		s.ClientKey != clientKey ||
-		s.BackendKey != backendKey ||
-		s.UserID != userID ||
-		s.Prefix != prefix ||
-		s.ProfileFingerprint != profileFP ||
-		s.TargetFingerprint != targetFP {
+	if !s.ownedForWrite(accessKeyID, clientKey, backendKey, userID, prefix, profileFP, targetFP) {
 		return nil, ErrForeignUpload
 	}
 
+	s.Mu.Lock()
+	s.pins++
+	s.TouchedAt = time.Now()
+	s.Mu.Unlock()
+
 	return s, nil
+}
+
+// ownedForWrite reports whether s belongs to this caller and still matches the
+// policy snapshot taken at CreateMultipartUpload.
+func (s *Session) ownedForWrite(accessKeyID, clientKey, backendKey string,
+	userID int64, prefix, profileFP, targetFP string,
+) bool {
+	return s.AccessKeyID == accessKeyID &&
+		s.ClientKey == clientKey &&
+		s.BackendKey == backendKey &&
+		s.UserID == userID &&
+		s.Prefix == prefix &&
+		s.ProfileFingerprint == profileFP &&
+		s.TargetFingerprint == targetFP
 }
 
 // GetForOwner checks only the access key and client key. Abort/ListParts must
@@ -325,6 +374,7 @@ func (reg *Registry) sweepExpiredAt(ttl time.Duration, maxSessions int, now time
 	type aged struct {
 		s       *Session
 		touched time.Time
+		pins    int
 	}
 
 	live := make([]aged, 0, len(reg.sessions))
@@ -334,9 +384,12 @@ func (reg *Registry) sweepExpiredAt(ttl time.Duration, maxSessions int, now time
 	for id, s := range reg.sessions {
 		s.Mu.Lock()
 		touched := s.TouchedAt
+		pins := s.pins
 		s.Mu.Unlock()
 
-		if ttl > 0 && now.Sub(touched) >= ttl {
+		// A pinned session is being read or written right now; neither its TTL
+		// nor the count limit may remove the files under the operation.
+		if pins == 0 && ttl > 0 && now.Sub(touched) >= ttl {
 			delete(reg.sessions, id)
 
 			expired = append(expired, s)
@@ -344,19 +397,26 @@ func (reg *Registry) sweepExpiredAt(ttl time.Duration, maxSessions int, now time
 			continue
 		}
 
-		live = append(live, aged{s: s, touched: touched})
+		live = append(live, aged{s: s, touched: touched, pins: pins})
 	}
 
-	// Over the limit: the least recently touched goes first, because spool
-	// space is the resource being protected, not the session count.
+	// Over the limit: the least recently touched unpinned session goes first,
+	// because spool space is the resource being protected, not the session
+	// count. If every session is pinned the limit is temporarily exceeded
+	// rather than deleting an upload in progress.
 	if maxSessions > 0 {
 		if over := len(live) - maxSessions; over > 0 {
 			slices.SortFunc(live, func(x, y aged) int { return x.touched.Compare(y.touched) })
 
-			for i := 0; i < over && i < len(live); i++ {
+			for i := 0; i < len(live) && over > 0; i++ {
+				if live[i].pins > 0 {
+					continue
+				}
+
 				delete(reg.sessions, live[i].s.UploadID)
 
 				expired = append(expired, live[i].s)
+				over--
 			}
 		}
 	}

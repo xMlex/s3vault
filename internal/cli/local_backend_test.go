@@ -190,3 +190,26 @@ func TestLocalBackendArchiveRequiresDir(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "backend.local.dir")
 }
+
+// Archiving a tree that contains the local object store would upload the
+// stored objects back into themselves; with --delete-after-upload it would
+// then remove the originals. The scan root must be refused when it overlaps the
+// store, like the server's plaintext roots are.
+func TestArchiveRefusesScanRootOverlappingLocalBackend(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	objects := filepath.Join(base, "objects")
+	cfg := writeConfig(t, base, fmt.Sprintf(`
+backend:
+  type: local
+  local:
+    dir: %q
+cache:
+  dir: %q
+`, objects, filepath.Join(base, "cache")))
+
+	_, err := run(t, "archive", base, "--config", cfg, "--older-than", "0s")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "overlap")
+}

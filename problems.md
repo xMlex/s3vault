@@ -2,7 +2,9 @@
 
 Бэклог дефектов, найденных при сверке `architecture.md` с кодом и сплошным аудитом путей записи/удаления/чтения.
 
-**Актуализировано 2026-11-13.** Решённые и снятые пункты удалены: D1–D3 (исправлены: `7125b0a`, `39c500c`, `4475601`), D12 и D15 (опровергнуты прогоном), P1-legacy и P2 (закрыты), пункт про `start-after` и префикс в List (исправлен — закрывается `TestScopeStartAfter`/`TestScopeListPrefix`) и пункт про метрику скачивания (опровергнут прогоном: `return cw.n, f.decryptStream(...)` читает `cw.n` после вызова, метрика показывает фактические байты). История карточек — в git.
+**Актуализировано 2026-12-07.** Решённые и снятые пункты удалены: D1–D3 (исправлены: `7125b0a`, `39c500c`, `4475601`), D12 и D15 (опровергнуты прогоном), P1-legacy и P2 (закрыты), пункт про `start-after` и префикс в List (исправлен — закрывается `TestScopeStartAfter`/`TestScopeListPrefix`) и пункт про метрику скачивания (опровергнут прогоном: `return cw.n, f.decryptStream(...)` читает `cw.n` после вызова, метрика показывает фактические байты). История карточек — в git.
+
+**Аудит потери данных, 2026-12-07:** исправлены и подтверждены регрессионными тестами: удаление источника по устаревшему снимку (TOCTOU между хешем и `os.Remove`), удаление цели симлинка вместо ссылки (и `Lstat`-проверка перед unlink, если ссылку подменили), безусловный компенсирующий `Delete` после «source changed» (мог снести объект чужого писателя), «воскрешение» удалённого объекта фоновой SWR-ревалидацией, `Clear` кэша во время fill (epoch), отрицательный/переполненный `--older-than` (включая границу округления), скан-корень, пересекающийся с `backend.local.dir` (включая путь через симлинк), fsync родителя и только что созданных каталогов у локального store при `--delete-after-upload` (существующее дерево платит один fsync на запись), пин сессии под блокировкой реестра на время `UploadPart`/`Complete` (включая окно lookup→запись), `DELETE` несуществующего ключа-каталога (`fs.ErrExist` → идемпотентный no-op на всех платформах, где `os.Remove` это сигнализирует), `Content-Length: 0` в HEAD при исчезнувшей записи кэша и коллизия namespace кэша при склейке через разделитель (теперь длинно-префиксный SHA-256). Механика — в `architecture.md`.
 
 **P1-итерация и D5/D8/KEK, 2026-11-13:** D4, D5, D6, D8, D13, D14 и пустой keyfile исправлены и закрыты постоянными тестами (`TestArchiveDeleteFlagsOverrideConfig`, `TestUploadDeleteFlagsOverrideConfig`, `TestDiskPopulateDiscardsWhenEntryInvalidated`, `TestDiskMarkValidatedKeepsFresherIdentity`, `TestFetchPopulateInvalidatedMidDownloadServesCurrentVersion`, `TestFetchMaterializeSWRRepopulatesOnChange`, `TestFetchDownloadRejectsTruncatedObject`, `TestFetchMaterializeRejectsTruncatedObject`, `TestArchiveUploadRejectsChangedSource`, `TestLoadKEKRejectsEmptyKeyFile`); карточки удалены, механика зафиксирована в `architecture.md` (Cache, Download, Archive reliability, encryption). Оставшиеся пункты переатестированы в тот же день: по каждому — чтение актуального кода и детерминированный прогон временным тестом с префиксом `TestZZVERIF_*` (после прогона тест удалён, продакшн-код не менялся). В каждой карточке строка **Проверка:** с командой и наблюдаемым результатом.
 
@@ -12,56 +14,20 @@
 
 ## Сводка
 
-**Открыто: 4 пункта** (D7, D9–D11) + 2 наблюдения в «Прочем» + 1 подтверждённый контракт (D16).
+**Открыто: 2 наблюдения в «Прочем»** + 1 подтверждённый контракт (D16). Карточки
+D7, D9, D10 и D11 закрыты 2026-12-07 и удалены; их механика зафиксирована в
+`architecture.md` и закрыта регрессионными тестами:
 
-| Пункт | Суть | Проверка |
-| --- | --- | --- |
-| D7 | не-unix lock — no-op, Windows в релизе | ✅ сборкой |
-| D9 | containerless `Salted__` под unmanaged-читателем | ✅ прогон |
-| D10 | namespace кэша не включает `s3.endpoint`/аккаунт | ✅ unit |
-| D11 | `max_sessions` сносит живую multipart-сессию | ✅ прогон |
-
----
-
-## Потеря / порча данных (`🟥`)
-
-Все пункты ниже — пути, где данные могут быть удалены или записаны искажённо **без ошибки на выходе**. Порядок — по достижимости из штатного конфига.
-
-### D7 — кэш: на не-unix межпроцессный lock — no-op, а Windows в релизе
-
-**Проверка:** ✅ статически/сборкой (переатестация 2026-11-13) — `GOOS=windows go build ./...` собирается; `GOOS=windows go list -f '{{.GoFiles}}' ./internal/adapter/cache/` → `[disk.go id.go lock_other.go]`, т.е. в сборке пустые заглушки; `.goreleaser.yml` по-прежнему содержит `windows` (linux, darwin, windows).
-
-**Статус:** 🟠 частично исправлено — ограничение задокументировано, код не менялся.
-**Где:** `internal/adapter/cache/lock_other.go:7,11,13` (пустые `lockExclusive`/`unlockExclusive` и `tryLockExclusive`, всегда `true`, под `//go:build !unix`); `.goreleaser.yml` собирает windows; документация — `architecture.md:412` («cross-process lock is `flock(LOCK_EX)` and is **unix-only** … two non-unix processes can populate the same entry concurrently»), `docs/reliability-review.md`.
-**Механика:** на Windows два процесса (или два «flight» одного ключа) не сериализуются: пишут один `dataRel+".tmp"` и `Rename` поверх → та же порча, что в D6, но без гонки. Реализации lock на Windows (`LockFileEx`) и проверки/отказа на старте при `GOOS=windows` с включённым кэшем нет.
-**Направление:** реализовать блокировку на Windows (`LockFileEx`) либо предупреждать/падать на старте при windows + cache.enabled (документация уже есть — осталось поведение).
-**Тест:** `GOOS=windows` — либо рабочий lock, либо отказ на старте.
-
----
-
-## Прочие находки — проверено прогоном (`🟠`)
-
-### D9 — legacy-ветка: `native`-читатель копирует `Salted__`-шифротекст как plaintext
-
-**Проверка:** ✅ прогон (переатестация 2026-11-13) — `go test -run TestZZVERIF_D9_ ./internal/adapter/encrypt/`: `DecryptAuto(&Native{}, objEnc="", payload="Salted__…")` вернул `err=<nil>` и скопировал шифротекст как plaintext (31 байт, вывод == payload); `LegacyPlaintext(&Native{}, "Salted__") = true` — ranged-читатель тоже отдаёт шифротекст по байтам.
-
-**Где:** `internal/adapter/encrypt/detect.go:59-81`: `decryptLegacy` — `:63-76` ветка `Passthrough` (mode=none) проверяет обе магии (`S3VLT01` `:64`, `Salted__` `:72`); `:77-79` ветка любого другого типа (в т.ч. `*Native`) — только `magicV1`; `:80-81` — всё остальное в `io.Copy` как plaintext.
-**Механика:** containerless-объект с payload `Salted__` под читателем `mode=native` (без `S3VCTR01`) отдаётся как открытый текст, rc=0. **Смягчающий контур:** managed-фасад страхует — `fetch_profile.go:55-75` (`legacyEncryptor` через `LegacyKind`) в managed-режиме отказывает («containerless object is command ciphertext»), а gateway всегда идёт через `WithProfile` (`scope.go:183`, `fetch.go:126`). Не закрыты `DecryptAuto` и unmanaged-базовый `Fetch` (CLI-путь, `fetch_profile.go:81-82`). `architecture.md:338-340` обещает отказ для обеих магий без такой оговорки.
-
-### D10 — namespace кэша не включает `s3.endpoint`/аккаунт
-
-**Проверка:** ✅ unit (переатестация 2026-11-13) — `go test -run TestZZVERIF_D10 ./internal/config/`: два конфига (`endpoint=https://minio-a.example`/`userA` и `https://minio-b.example`/`userB`, bucket одинаковый) дают одинаковый `CacheNamespace()` и одинаковый `cache.ID` (`bc4ccf82…`).
-
-**Где:** `internal/config/config.go:670-675` (`CacheNamespace()` для `BackendS3` возвращает только `c.S3.Bucket`); `internal/adapter/cache/id.go:15-21` (`cache.ID = SHA-256(namespace, backendKey, encFP)`); глобальный путь — `internal/cli/root.go:505` (`fetch.WithCache(d, cfg.CacheNamespace(), encFP)`), `internal/s3api/scope.go:58` (`cacheBucket` для static principal'ов); окно — `internal/service/fetch.go:368` (внутри `soft_ttl` hit отдаётся без S3 HEAD; дефолт `soft_ttl=20s`, `config.go:262`).
-**Механика:** смена `s3.endpoint`/аккаунта при том же `bucket` и `cache.dir` → тот же `cache.ID` → старый plaintext отдаётся в окне `soft_ttl` (при совпавших ETag/sha — дольше). **Контраст:** per-user target'ы уже включают endpoint — `internal/adapter/s3target/profile.go:431-448` (`Namespace` = endpoint/region/bucket/prefix/accessKey); дыра только в глобальном пути `s3.*`.
-
-### D11 — `max_sessions` вытесняет живую multipart-сессию
-
-**Проверка:** ✅ прогон (переатестация 2026-11-13) — `go test -run TestZZVERIF_D11_ ./internal/s3api/`: **(A)** три неистёкших сессии (ttl=1h), у «живой» принята часть; sweep с `max=2` удаляет её каталог вместе с частью → `Get` = `os.ErrNotExist`, `Complete` ответит `NoSuchUpload`; **(B)** TOCTOU `get`→sweep→`spoolPart`: запись в снесённый каталог падает с ENOENT на `os.CreateTemp` — клиент получает 500, а не молчаливый 200; **(C)** стресс 300 мс: 0 успешных записей на вытесненной сессии, 278 × `ErrNotExist`. Подвариант «вытеснение по TTL в середине записи» по-прежнему опровергнут: `touch()` пинит сессию (`multipart.go:257`), `TestInFlightUploadPartPinsTheSession` проходит.
-
-**Где:** `internal/s3api/session/registry.go:352-362`: при `len(live) > maxSessions` LRU-сессии удаляются (`delete` + `reg.remove` → `os.RemoveAll` каталога `:295-306`) **без проверки TTL и без пина in-flight** — попадают и только что активные сессии.
-**Механика:** LRU-вытеснение сносит каталог сессии, которая ещё используется (между частями) → принятые части пропадают, `Complete` → `NoSuchUpload`. После D3-фикса окно `get`→sweep→`spoolPart` даёт чистый ENOENT/500, а не «200 на удалённые байты» — но исход «часть принята (200), затем каталог удалён» остаётся следствием самого вытеснения. Реальная проблема — только `max_sessions`.
-**Направление:** при вытеснении по лимиту проверять TTL и не трогать сессии с in-flight операциями (пин, как у `touch()`).
+- D7 — `internal/adapter/cache/lock_windows.go` (`LockFileEx`), `lock_other.go`
+  остаётся no-op только для платформ, которые не unix и не windows.
+- D9 — `internal/adapter/encrypt/detect.go`: контейнерless `Salted__`
+  отвергается любым читателем, включая `mode=native`, и в ranged-пути
+  (`LegacyPlaintext`). Тест `TestDecryptAutoLegacyNativeRefusesCommandCiphertext`.
+- D10 — `Config.CacheNamespace()` хеширует `bucket`, `endpoint` и `access key`
+  с длинно-префиксным кодированием. Тест `TestCacheNamespaceSeparatesS3Endpoints`.
+- D11 — `Session.Begin/End` пинят сессию на время `UploadPart`/`Complete`;
+  вытеснение по `max_sessions` не трогает пиннированные сессии. Тест
+  `TestSweepMaxSessionsDoesNotEvictPinnedUpload`.
 
 ---
 

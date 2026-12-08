@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -376,7 +377,15 @@ func TestCacheNamespaceS3(t *testing.T) {
 	v.Set("s3.prefix", "backups")
 	cfg, err := Load(v)
 	require.NoError(t, err)
-	assert.Equal(t, "my-bucket", cfg.CacheNamespace())
+
+	ns := cfg.CacheNamespace()
+	assert.True(t, strings.HasPrefix(ns, "s3:"), "got %q", ns)
+	assert.Equal(t, ns, cfg.CacheNamespace(), "the namespace must be stable")
+
+	other := cfg
+	other.S3.Bucket = "other-bucket"
+	assert.NotEqual(t, ns, other.CacheNamespace(), "a different bucket is a different data set")
+
 	assert.Equal(t, "backups", cfg.KeyPrefix())
 }
 
@@ -525,4 +534,57 @@ func TestCommandArgvFromEnv(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"cryptcp", "-encrypt", "--thumbprint", "AA"}, cfg.Encryption.Command.Encrypt)
 	assert.Equal(t, []string{"cryptcp", "-decrypt", "--thumbprint", "AA"}, cfg.Encryption.Command.Decrypt)
+}
+
+// Two different S3 endpoints (or accounts) must never share plaintext cache
+// entries: a stale hit would serve bytes from the old account for soft_ttl and
+// longer if the ETag happens to match (problems.md D10).
+func TestCacheNamespaceSeparatesS3Endpoints(t *testing.T) {
+	t.Parallel()
+
+	a := Config{Backend: BackendConfig{Type: BackendS3}, S3: S3Config{
+		Bucket: "shared", Endpoint: "https://minio-a.example", AccessKey: "userA",
+	}}
+	b := Config{Backend: BackendConfig{Type: BackendS3}, S3: S3Config{
+		Bucket: "shared", Endpoint: "https://minio-b.example", AccessKey: "userB",
+	}}
+
+	assert.NotEqual(t, a.CacheNamespace(), b.CacheNamespace())
+
+	// The tuple is length-prefixed before hashing: a value containing the old
+	// separator must not collide with another backend.
+	c := Config{Backend: BackendConfig{Type: BackendS3}, S3: S3Config{Bucket: "a|b"}}
+	d := Config{Backend: BackendConfig{Type: BackendS3}, S3: S3Config{Bucket: "a", Endpoint: "b"}}
+	assert.NotEqual(t, c.CacheNamespace(), d.CacheNamespace())
+}
+
+// Archiving a tree that contains the local store would upload the store into
+// itself and, with a delete flag, remove the originals.
+func TestCheckScanRootRejectsLocalStoreOverlap(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	cfg := Config{
+		Backend: BackendConfig{Type: BackendLocal, Local: LocalConfig{Dir: filepath.Join(base, "objects")}},
+		Cache:   CacheConfig{Dir: filepath.Join(base, "cache")},
+	}
+
+	require.Error(t, cfg.CheckScanRoot(base))
+	require.NoError(t, cfg.CheckScanRoot(filepath.Join(base, "logs")))
+}
+
+// The overlap check resolves symlinks: a root that is a link to a tree
+// containing the store must be refused like the tree itself.
+func TestCheckScanRootResolvesSymlinks(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(base, "objects"), 0o700))
+
+	link := filepath.Join(base, "link")
+	require.NoError(t, os.Symlink(base, link))
+
+	cfg := Config{Backend: BackendConfig{Type: BackendLocal, Local: LocalConfig{Dir: filepath.Join(base, "objects")}}}
+
+	require.Error(t, cfg.CheckScanRoot(link))
 }

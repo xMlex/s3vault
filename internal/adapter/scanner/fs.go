@@ -77,6 +77,7 @@ func (s *FS) Stat(root, name string) (domain.FileInfo, error) {
 		RelPath: rel,
 		Size:    st.Size(),
 		ModTime: st.ModTime(),
+		Version: domain.VersionOf(st),
 	}, nil
 }
 
@@ -158,6 +159,7 @@ func (s *FS) fileInfo(absRoot, path string, d fs.DirEntry) (domain.FileInfo, boo
 		RelPath: rel,
 		Size:    st.Size(),
 		ModTime: st.ModTime(),
+		Version: domain.VersionOf(st),
 	}, false, nil
 }
 
@@ -186,10 +188,12 @@ func (s *FS) followSymlink(absRoot, path string) (domain.FileInfo, bool, error) 
 		return domain.FileInfo{}, false, err
 	}
 	return domain.FileInfo{
-		AbsPath: target,
-		RelPath: rel,
-		Size:    st.Size(),
-		ModTime: st.ModTime(),
+		AbsPath:     target,
+		RelPath:     rel,
+		Size:        st.Size(),
+		ModTime:     st.ModTime(),
+		Version:     domain.VersionOf(st),
+		SymlinkPath: path,
 	}, false, nil
 }
 

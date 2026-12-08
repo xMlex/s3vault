@@ -22,7 +22,9 @@ func TestArchiveDeleteFlagsOverrideConfig(t *testing.T) {
 		base := t.TempDir()
 		objects = filepath.Join(base, "objects")
 		cfg = writeConfig(t, base, "backend:\n  type: local\n  local:\n    dir: "+objects+"\narchive:\n  delete_after_upload: true\n  delete_if_exists: true\n")
-		src = filepath.Join(base, "app.log")
+		srcDir := filepath.Join(base, "src")
+		require.NoError(t, os.MkdirAll(srcDir, 0o700))
+		src = filepath.Join(srcDir, "app.log")
 		require.NoError(t, os.WriteFile(src, []byte("payload\n"), 0o600))
 
 		old := time.Now().Add(-10 * 24 * time.Hour)
@@ -61,7 +63,9 @@ func TestUploadDeleteFlagsOverrideConfig(t *testing.T) {
 	base := t.TempDir()
 	objects := filepath.Join(base, "objects")
 	cfg := writeConfig(t, base, "backend:\n  type: local\n  local:\n    dir: "+objects+"\narchive:\n  delete_after_upload: true\n")
-	src := filepath.Join(base, "u.log")
+	srcDir := filepath.Join(base, "src")
+	require.NoError(t, os.MkdirAll(srcDir, 0o700))
+	src := filepath.Join(srcDir, "u.log")
 	require.NoError(t, os.WriteFile(src, []byte("payload\n"), 0o600))
 
 	// First upload with the explicit keep-flag: config says delete, flag says no.

@@ -274,3 +274,47 @@ func TestFetchMaterializeSWRRepopulatesOnChange(t *testing.T) {
 		return err == nil && string(b) == "v2"
 	}, 2*time.Second, 10*time.Millisecond)
 }
+
+// A background revalidation that finds the object gone must drop the cache
+// entry. Leaving it in place resurrects a deleted object for the whole hard
+// TTL (168h by default) and every stale hit schedules another no-op refresh.
+func TestFetchRevalidateDropsEntryForDeletedObject(t *testing.T) {
+	t.Parallel()
+
+	inner := newMemStore()
+	putContained(t, inner, "k", []byte("hello"))
+	disk, err := cache.New(cache.Options{Dir: t.TempDir(), TTL: time.Hour})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = disk.Close() })
+
+	f := service.NewFetch(inner, encrypt.Passthrough{}).
+		WithCache(disk, "bucket", "fp").
+		WithSoftTTL(20 * time.Millisecond)
+
+	_, err = f.Materialize(context.Background(), "k")
+	require.NoError(t, err)
+
+	inner.mu.Lock()
+	delete(inner.body, "k")
+	delete(inner.meta, "k")
+	inner.mu.Unlock()
+
+	time.Sleep(40 * time.Millisecond)
+
+	// A stale hit pins the body and schedules the refresh.
+	rc, _, err := f.Open(context.Background(), "k")
+	require.NoError(t, err)
+	_, err = io.ReadAll(rc)
+	require.NoError(t, err)
+	require.NoError(t, rc.Close())
+
+	id := cache.ID("bucket", "k", "fp")
+
+	require.Eventually(t, func() bool {
+		_, _, hit, lookupErr := disk.Lookup(context.Background(), id)
+		return lookupErr == nil && !hit
+	}, 2*time.Second, 10*time.Millisecond, "a deleted object must not stay in the cache")
+
+	_, err = f.Materialize(context.Background(), "k")
+	require.ErrorIs(t, err, domain.ErrNotFound)
+}

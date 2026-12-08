@@ -19,6 +19,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -194,8 +195,11 @@ func (s *Store) Put(ctx context.Context, key string, r io.Reader, meta domain.Pu
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+
+	var created []string
 	if dir := filepath.Dir(rel); dir != "." {
-		if err := s.root.MkdirAll(dir, dirMode); err != nil {
+		created, err = s.ensureParent(dir)
+		if err != nil {
 			return fmt.Errorf("put %s: %w", key, err)
 		}
 	}
@@ -220,8 +224,9 @@ func (s *Store) Put(ctx context.Context, key string, r io.Reader, meta domain.Pu
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("put %s: %w", key, err)
 	}
-	if err := s.root.Rename(tmp, rel); err != nil {
-		return fmt.Errorf("put %s: %w", key, err)
+
+	if err := s.commitPut(tmp, rel, key, created); err != nil {
+		return err
 	}
 	committed = true
 
@@ -553,6 +558,101 @@ func (s *Store) open(ctx context.Context, key string) (*os.File, fs.FileInfo, er
 		return nil, nil, domain.ErrNotFound
 	}
 	return f, fi, nil
+}
+
+// commitPut renames the completed temp file into place and flushes the directory
+// entries before reporting success: with --delete-after-upload the source is
+// removed right after Put returns, and a rename that only reached the page cache
+// would lose the only copy.
+func (s *Store) commitPut(tmp, rel, key string, created []string) error {
+	if err := s.root.Rename(tmp, rel); err != nil {
+		return fmt.Errorf("put %s: %w", key, err)
+	}
+
+	if err := s.syncAfterRename(filepath.Dir(rel), created); err != nil {
+		return fmt.Errorf("put %s: sync dir: %w", key, err)
+	}
+
+	return nil
+}
+
+// syncAfterRename flushes the object's parent directory and every directory in
+// which this Put created a child. Directories that already existed need no
+// flush: only the parent's entry changed (the rename). Syncing the whole chain
+// unconditionally would cost one fsync per path component on every write, which
+// measurably doubles the latency of a Put on an existing tree.
+func (s *Store) syncAfterRename(dir string, created []string) error {
+	stop := dir
+	if len(created) > 0 {
+		// created is deepest first; its last element was made in the first
+		// pre-existing ancestor, whose entry must be flushed too.
+		stop = filepath.Dir(created[len(created)-1])
+	}
+
+	for {
+		if err := syncDir(s.root, dir); err != nil {
+			return err
+		}
+
+		parent := filepath.Dir(dir)
+		if dir == stop || parent == dir {
+			return nil
+		}
+
+		dir = parent
+	}
+}
+
+// ensureParent makes dir exist and returns the directories it created, deepest
+// first. The common case (the tree already exists) costs one Stat and no work;
+// only a genuinely new path is walked and created.
+func (s *Store) ensureParent(dir string) ([]string, error) {
+	fi, err := s.root.Stat(dir)
+	switch {
+	case err == nil:
+		if !fi.IsDir() {
+			return nil, &fs.PathError{Op: "mkdir", Path: dir, Err: syscall.ENOTDIR}
+		}
+
+		return nil, nil
+	case !errors.Is(err, fs.ErrNotExist):
+		return nil, err
+	}
+
+	var missing []string
+
+	for d := dir; ; {
+		missing = append(missing, d)
+
+		parent := filepath.Dir(d)
+		if parent == d {
+			break
+		}
+
+		fi, statErr := s.root.Stat(parent)
+		if statErr == nil {
+			if !fi.IsDir() {
+				return nil, &fs.PathError{Op: "mkdir", Path: parent, Err: syscall.ENOTDIR}
+			}
+
+			break
+		}
+
+		if !errors.Is(statErr, fs.ErrNotExist) {
+			return nil, statErr
+		}
+
+		d = parent
+	}
+
+	for i := range slices.Backward(missing) {
+		// A concurrent writer may have created it in the meantime.
+		if mkErr := s.root.Mkdir(missing[i], dirMode); mkErr != nil && !errors.Is(mkErr, fs.ErrExist) {
+			return nil, mkErr
+		}
+	}
+
+	return missing, nil
 }
 
 func (s *Store) createTemp() (string, *os.File, error) {

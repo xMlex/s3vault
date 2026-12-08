@@ -18,7 +18,12 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 		return err
 	}
 	if err := s.root.Remove(rel); err != nil {
-		if !isNotFound(err) {
+		// A key can name a directory only because S3 has no hierarchy: "a/b"
+		// exists while "a" does not. Removing that non-empty directory is the
+		// filesystem saying "no object a", not a server error (ENOTEMPTY/EEXIST
+		// on unix, ERROR_DIR_NOT_EMPTY on Windows, which Go exposes as
+		// fs.ErrExist). The child stays untouched.
+		if !isNotFound(err) && !errors.Is(err, fs.ErrExist) {
 			return fmt.Errorf("delete %s: %w", key, err)
 		}
 	}

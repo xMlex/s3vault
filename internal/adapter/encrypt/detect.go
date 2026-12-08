@@ -56,29 +56,44 @@ func decryptLegacy(ctx context.Context, enc port.Encryptor, dst io.Writer, src i
 		return fmt.Errorf("read object header: %w", err)
 	}
 	src = io.MultiReader(bytes.NewReader(head[:n]), src)
+
 	if _, ok := enc.(*Command); ok {
 		return enc.Decrypt(ctx, dst, src)
 	}
 
-	if _, plain := enc.(Passthrough); plain {
-		if n == len(magicV1) && string(head) == magicV1 {
+	_, plain := enc.(Passthrough)
+
+	if n == len(magicV1) && string(head) == magicV1 {
+		if plain {
 			return fmt.Errorf("object is encrypted; configure encryption.mode=native or command")
 		}
-		// OpenSSL's envelope marker, as emitted for a command-mode ciphertext.
-		// It is not the native magic, so without this check it would be copied
-		// out as plaintext — the one containerless case that cannot fail loudly
-		// any other way. An 8-byte prefix is not proof of ciphertext, so the
-		// message names both readings rather than asserting one.
-		if n >= len(opensslMagic) && string(head[:len(opensslMagic)]) == opensslMagic {
+
+		return enc.Decrypt(ctx, dst, src)
+	}
+
+	// OpenSSL's envelope marker, as emitted for a command-mode ciphertext. It is
+	// not the native magic, so without this check it would be copied out as
+	// plaintext — the one containerless case that cannot fail loudly any other
+	// way. An 8-byte prefix is not proof of ciphertext, so the message names both
+	// readings rather than asserting one.
+	if hasOpenSSLMagic(head, n) {
+		if plain {
 			return fmt.Errorf("object starts with the openssl envelope marker (%s) and carries no S3VCTR01 container; "+
 				"if it is ciphertext, configure encryption.mode=command, otherwise it cannot be read as plaintext",
 				opensslMagic)
 		}
-	} else if n == len(magicV1) && string(head) == magicV1 {
-		return enc.Decrypt(ctx, dst, src)
+
+		return fmt.Errorf("object starts with the openssl envelope marker (%s) and carries no S3VCTR01 container; "+
+			"it is command ciphertext, so this reader cannot decrypt it",
+			opensslMagic)
 	}
+
 	_, err = io.Copy(dst, src)
 	return err
+}
+
+func hasOpenSSLMagic(head []byte, n int) bool {
+	return n >= len(opensslMagic) && string(head[:len(opensslMagic)]) == opensslMagic
 }
 
 // LegacyPlaintext reports whether a containerless payload is plaintext for this
@@ -104,9 +119,19 @@ func LegacyPlaintext(enc port.Encryptor, prefix []byte) bool {
 
 		return true
 	}
-	// A native reader copies a containerless payload unless it carries the native
-	// magic; with the magic it must decrypt the whole stream.
-	return len(prefix) < len(magicV1) || string(prefix[:len(magicV1)]) != magicV1
+	// A native reader copies a containerless payload unless it carries one of
+	// the ciphertext magics: the native one must be decrypted, and the openssl
+	// one is command ciphertext this reader cannot remove, so it is refused
+	// rather than streamed as plaintext.
+	if len(prefix) >= len(magicV1) && string(prefix[:len(magicV1)]) == magicV1 {
+		return false
+	}
+
+	if len(prefix) >= len(opensslMagic) && string(prefix[:len(opensslMagic)]) == opensslMagic {
+		return false
+	}
+
+	return true
 }
 
 // LegacyKind classifies a containerless prefix by the magic it starts with.

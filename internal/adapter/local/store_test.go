@@ -779,3 +779,22 @@ func keysOf(page domain.ListPage) []string {
 	}
 	return keys
 }
+
+// S3 has no hierarchy: deleting key "a" when only "a/b" exists is an idempotent
+// no-op, because there is no object "a". On a filesystem "a" is a non-empty
+// directory, and Remove used to fail with ENOTEMPTY, which the facade surfaced
+// as a 500 instead of a successful delete.
+func TestDeleteDirectoryKeyIsIdempotent(t *testing.T) {
+	t.Parallel()
+
+	st, _ := newStore(t)
+	ctx := context.Background()
+
+	put(t, st, "a/b", "child")
+
+	require.NoError(t, st.Delete(ctx, "a"))
+
+	body, _, err := st.Get(ctx, "a/b")
+	require.NoError(t, err, "deleting the absent parent must not touch the child")
+	require.NoError(t, body.Close())
+}

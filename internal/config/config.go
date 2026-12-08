@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
@@ -667,11 +669,71 @@ func pathContains(parent, child string) bool {
 func (c Config) KeyPrefix() string { return c.S3.Prefix }
 
 // CacheNamespace isolates plaintext cache ids per backend (see cache.ID).
+//
+// For S3 it covers the endpoint and access key as well as the bucket: the same
+// bucket name on two MinIO endpoints, or under two accounts, is two different
+// data sets, and a shared namespace would serve plaintext from the other one
+// until the soft TTL expires (problems.md D10). The tuple is length-prefixed
+// before hashing, so a value containing the separator cannot forge another
+// backend's namespace.
 func (c Config) CacheNamespace() string {
 	if c.Backend.Type == BackendLocal {
 		return "local:" + c.Backend.Local.Dir
 	}
-	return c.S3.Bucket
+
+	h := sha256.New()
+	for _, field := range []string{c.S3.Bucket, strings.TrimSpace(c.S3.Endpoint), strings.TrimSpace(c.S3.AccessKey)} {
+		_, _ = fmt.Fprintf(h, "%d:%s;", len(field), field)
+	}
+
+	return "s3:" + hex.EncodeToString(h.Sum(nil))
+}
+
+// CheckScanRoot refuses a scan root that overlaps the local object store. Such a
+// root re-archives the stored objects into themselves and, with a delete flag,
+// removes the originals: the store would then hold a second, differently keyed
+// copy while the client-visible keys are gone.
+func (c Config) CheckScanRoot(root string) error {
+	if c.Backend.Type != BackendLocal {
+		return nil
+	}
+
+	store := strings.TrimSpace(c.Backend.Local.Dir)
+	if store == "" {
+		return nil
+	}
+
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return fmt.Errorf("scan root: %w", err)
+	}
+
+	absStore, err := filepath.Abs(store)
+	if err != nil {
+		return fmt.Errorf("backend.local.dir: %w", err)
+	}
+
+	// Resolve symlinks where the path exists: the comparison is otherwise
+	// lexical, and "archive /data/link" pointing at /data would slip past a
+	// check against /data/vault.
+	if pathsOverlap(resolvedPath(absRoot), resolvedPath(absStore)) {
+		return fmt.Errorf(
+			"scan root %q must not overlap backend.local.dir %q: archived objects would be re-archived and, with a delete flag, removed",
+			absRoot, absStore,
+		)
+	}
+
+	return nil
+}
+
+// resolvedPath returns p with symlinks resolved. A path that does not exist yet
+// (the store directory is created later) is returned unchanged.
+func resolvedPath(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
+
+	return p
 }
 
 // NormalizeThumbprint strips spaces and colons from a SHA-1 hex thumbprint.

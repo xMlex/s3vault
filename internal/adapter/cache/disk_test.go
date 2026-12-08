@@ -516,3 +516,28 @@ func newTestDisk(t *testing.T, opt Options) *Disk {
 	t.Cleanup(func() { _ = d.Close() })
 	return d
 }
+
+// Clear is an invalidation of every entry. A populate that started before it
+// must discard itself instead of committing a body the operator has just
+// deleted (problems.md D6 extended to Clear).
+func TestDiskPopulateDiscardsWhenClearedMidFill(t *testing.T) {
+	t.Parallel()
+
+	d := newTestDisk(t, Options{TTL: time.Hour})
+	id := ID("b", "k", "fp")
+
+	_, err := d.Populate(context.Background(), id, port.EntryMeta{}, func(w io.Writer) (port.EntryMeta, error) {
+		// Clear the cache while this fill is running: the shard directory,
+		// including this fill's temp file, is removed from under it.
+		require.NoError(t, d.Clear())
+
+		_, werr := io.WriteString(w, "hello")
+
+		return port.EntryMeta{}, werr
+	})
+	require.ErrorIs(t, err, ErrInvalidated)
+
+	_, _, hit, lookupErr := d.Lookup(context.Background(), id)
+	require.NoError(t, lookupErr)
+	assert.False(t, hit, "a fill invalidated by Clear must not resurrect an entry")
+}

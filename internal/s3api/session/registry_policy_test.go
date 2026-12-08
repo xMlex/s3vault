@@ -18,6 +18,8 @@ func TestRegistryUserPolicy(t *testing.T) {
 	require.NoError(t, err)
 	assert.Same(t, s, got)
 
+	defer got.End()
+
 	tests := []struct {
 		name string
 		fn   func() error

@@ -241,3 +241,30 @@ func newRecordingCommand(t *testing.T) (*Command, string) {
 
 	return cmd, marker
 }
+
+// A native reader used to copy a containerless OpenSSL envelope (Salted__) as
+// plaintext: it checked only the S3VLT01 magic. The containerless shape is
+// precisely the one that carries no enc field, so both ciphertext magics must be
+// refused, not only the native one (problems.md D9).
+func TestDecryptAutoLegacyNativeRefusesCommandCiphertext(t *testing.T) {
+	t.Parallel()
+
+	payload := []byte("Salted__" + "ciphertext")
+
+	var out bytes.Buffer
+
+	err := DecryptAuto(context.Background(), stubNative{}, "", &out, bytes.NewReader(payload))
+	require.Error(t, err)
+	assert.Empty(t, out.String(), "ciphertext must never leave as plaintext")
+	assert.False(t, LegacyPlaintext(stubNative{}, payload), "the ranged path must not pass it through either")
+}
+
+// stubNative is a native-format encryptor whose payload crypto is irrelevant:
+// the legacy classifier must reject the object before any decryptor runs.
+type stubNative struct{}
+
+func (stubNative) Name() string { return NameNative }
+
+func (stubNative) Encrypt(context.Context, io.Writer, io.Reader) error { return nil }
+
+func (stubNative) Decrypt(context.Context, io.Writer, io.Reader) error { return nil }

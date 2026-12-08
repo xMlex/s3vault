@@ -67,6 +67,10 @@ type Disk struct {
 	// time when it changed: the entry was invalidated while the fill ran, and
 	// committing would resurrect the pre-invalidation version.
 	gens map[string]uint64
+	// epoch is bumped by Clear, which invalidates every id at once. A per-id gen
+	// cannot express that, so a fill also captures the epoch and discards itself
+	// when it changed.
+	epoch uint64
 }
 
 var _ port.PlaintextCache = (*Disk)(nil)
@@ -555,6 +559,22 @@ func (d *Disk) loadGen(key string) uint64 {
 	return d.gens[key]
 }
 
+func (d *Disk) loadEpoch() uint64 {
+	d.idxMu.RLock()
+	defer d.idxMu.RUnlock()
+
+	return d.epoch
+}
+
+// invalidated reports whether the entry (gen) or the whole cache (epoch) was
+// removed since a populate captured its generation.
+func (d *Disk) invalidated(id port.CacheID, gen, epoch uint64) bool {
+	d.idxMu.RLock()
+	defer d.idxMu.RUnlock()
+
+	return d.gens[string(id)] != gen || d.epoch != epoch
+}
+
 // clearGenIf forgets the counter when no removal happened since gen, keeping
 // the map bounded by ids that actually raced a removal.
 func (d *Disk) clearGenIf(key string, gen uint64) {
@@ -673,6 +693,8 @@ func (d *Disk) populate(ctx context.Context, id port.CacheID, meta port.EntryMet
 	// (checked again at commit time), so a GET that raced a PUT cannot commit
 	// the pre-PUT version over the completed invalidation.
 	gen := d.loadGen(string(id))
+	epoch := d.loadEpoch()
+
 	if p, stored, hit, err := d.Lookup(ctx, id); err != nil {
 		return "", err
 	} else if hit && entryUnchanged(stored, meta) {
@@ -706,14 +728,14 @@ func (d *Disk) populate(ctx context.Context, id port.CacheID, meta port.EntryMet
 		return "", err
 	}
 
-	return d.fillEntry(id, meta, fill, gen, dataRel, metaRel)
+	return d.fillEntry(id, meta, fill, gen, epoch, dataRel, metaRel)
 }
 
 // fillEntry streams one fill into a unique temp, renames it into place and
 // commits the sidecar. It runs under the entry's lock; gen is the removal
-// counter captured before the fill, and a change means the entry was
-// invalidated while the fill ran.
-func (d *Disk) fillEntry(id port.CacheID, meta port.EntryMeta, fill func(w io.Writer) (port.EntryMeta, error), gen uint64, dataRel, metaRel string) (string, error) {
+// counter captured before the fill and epoch the Clear generation, so a change
+// in either means the entry was invalidated while the fill ran.
+func (d *Disk) fillEntry(id port.CacheID, meta port.EntryMeta, fill func(w io.Writer) (port.EntryMeta, error), gen, epoch uint64, dataRel, metaRel string) (string, error) {
 	// Unique per-fill temp: a removal that races this fill can never truncate
 	// or rename over another fill's file, and two retries of one part number
 	// cannot collide either (problems.md D6).
@@ -733,6 +755,13 @@ func (d *Disk) fillEntry(id port.CacheID, meta port.EntryMeta, fill func(w io.Wr
 	if ferr != nil {
 		_ = tf.Close()
 		return "", ferr
+	}
+	// Checked before the rename as well as after it: Clear can remove the shard
+	// (and this temp file) while the fill runs, and a removal must discard the
+	// fill instead of leaving a half-committed entry.
+	if d.invalidated(id, gen, epoch) {
+		_ = tf.Close()
+		return "", ErrInvalidated
 	}
 	if err := tf.Sync(); err != nil {
 		_ = tf.Close()
@@ -760,7 +789,7 @@ func (d *Disk) fillEntry(id port.CacheID, meta port.EntryMeta, fill func(w io.Wr
 		return "", err
 	}
 
-	if d.loadGen(string(id)) != gen {
+	if d.invalidated(id, gen, epoch) {
 		// The entry was removed while this fill was running. Committing would
 		// resurrect the pre-removal version past a completed invalidation.
 		_ = d.root.Remove(dataRel)
@@ -1019,6 +1048,7 @@ func (d *Disk) Clear() error {
 		}
 	}
 	d.idxMu.Lock()
+	d.epoch++
 	d.index = make(map[string]indexEntry)
 	d.totalBytes = 0
 	d.idxMu.Unlock()
