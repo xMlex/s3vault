@@ -999,7 +999,7 @@ S3VAULT_E2E_NO_COMPOSE=1 ./scripts/e2e.sh all
 
 ## HTTP-сервер
 
-Здесь `s3vault server` — это **шлюз** (см. «Режимы работы»): своего хранилища у него нет, он стоит перед хранилищем и сам ходит в него как клиент. Слушает `127.0.0.1:8080` по умолчанию. Единственный фронтенд данных — **S3-совместимый API** (SigV4, path-style): Get/Put/Delete/List через `Fetch`/`Archive` (и кэш, если включён). Список — только ListObjectsV2; запрос v1 (`list-type` ≠ 2 или `marker` без `list-type`) отклоняется с `501 NotImplemented`. Обычный HTTP-слушатель отдаёт только `/health` и `/ready`.
+Здесь `s3vault server` — это **шлюз** (см. «Режимы работы»): своего хранилища у него нет, он стоит перед хранилищем и сам ходит в него как клиент. Слушает `127.0.0.1:8080` по умолчанию. Единственный фронтенд данных — **S3-совместимый API** (SigV4, path-style): Get/Put/Delete/DeleteObjects/List через `Fetch`/`Archive` (и кэш, если включён). `DeleteObjects` (`POST /bucket?delete`) принимает до 1000 ключей, авторизует каждый ключ до первого удаления и отвечает per-key результатом; удаление несуществующего ключа — успех, как в S3. Без него клиенты, которые чистят репозиторий пакетами (retention WAL-G, `mc rm --recursive`), получали 405, хотя одиночный `DELETE` работал. Список — только ListObjectsV2; запрос v1 (`list-type` ≠ 2 или `marker` без `list-type`) отклоняется с `501 NotImplemented`. Обычный HTTP-слушатель отдаёт только `/health` и `/ready`.
 
 S3-фасад **обязателен**: нужен либо `server.auth.backend=postgres` с DSN, либо пара `server.s3_access_key` / `server.s3_secret_key`. Bearer-токен `server.token` и маршруты `HTTP /files` удалены — шлюз говорит с клиентами только по S3.
 

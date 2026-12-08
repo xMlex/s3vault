@@ -75,6 +75,11 @@ var messages = map[Code]string{
 	ServiceUnavailable:    "The service is temporarily unavailable. Please retry.",
 }
 
+// Message returns the canonical English message for code. The DeleteObjects
+// response reports per-key failures, so its handler needs the catalog text for a
+// code it did not construct itself.
+func Message(code Code) string { return messages[code] }
+
 var status = map[Code]int{
 	AccessDenied:          http.StatusForbidden,
 	NoSuchKey:             http.StatusNotFound,

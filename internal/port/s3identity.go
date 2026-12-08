@@ -40,6 +40,11 @@ const (
 	S3OpCompleteMultipartUpload
 	S3OpAbortMultipartUpload
 	S3OpListParts
+	// S3OpDeleteObjects is the bulk form of S3OpDelete: many keys in one POST.
+	// The routing stage only knows the bucket (the keys are in the body), so
+	// Allow must treat this as a bucket-level operation; the handler then
+	// authorizes every key individually as S3OpDelete before deleting anything.
+	S3OpDeleteObjects
 )
 
 // SSEKMS is the destination's server-side encryption with AWS KMS. Its

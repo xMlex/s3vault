@@ -252,6 +252,8 @@ func (a *API) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		a.handlePut(w, r, vr, sc, bucket, key)
 	case port.S3OpDelete:
 		a.handleDelete(w, r, sc, bucket, key)
+	case port.S3OpDeleteObjects:
+		a.handleDeleteObjects(w, r, sc, bucket)
 	case port.S3OpCreateMultipartUpload:
 		a.handleCreateMultipartUpload(w, r, sc, bucket, key, prin)
 	case port.S3OpUploadPart:
@@ -295,6 +297,8 @@ func opMetric(op port.S3Op) string {
 		return "put"
 	case port.S3OpDelete:
 		return "delete"
+	case port.S3OpDeleteObjects:
+		return "delete_objects"
 	case port.S3OpList:
 		return "list"
 	case port.S3OpHeadBucket:
@@ -402,7 +406,19 @@ func classify(method, bucket, key string, query url.Values) (op port.S3Op, rejec
 // MethodNotAllowed, which claims the verb is unknown and is what clients read as
 // a broken endpoint.
 func classifyPost(bucket, key string, query url.Values, hasUploadID bool) (port.S3Op, s3err.Code, bool) {
-	if bucket == "" || key == "" {
+	if bucket == "" {
+		return port.S3OpUnknown, "", false
+	}
+
+	// DeleteObjects is the only bucket-level POST: the keys travel in the XML
+	// body, not in the path. It must be matched before the "POST needs a key"
+	// rejection below, which answered 405 to every client that deletes more
+	// than one object per request (WAL-G retention, `mc rm --recursive`).
+	if key == "" {
+		if query.Has("delete") {
+			return port.S3OpDeleteObjects, "", true
+		}
+
 		return port.S3OpUnknown, "", false
 	}
 

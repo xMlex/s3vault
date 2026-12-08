@@ -159,7 +159,7 @@ func (i *Identity) Allow(_ context.Context, p port.Principal, op port.S3Op, buck
 	}
 
 	switch op {
-	case port.S3OpHeadBucket, port.S3OpList:
+	case port.S3OpHeadBucket, port.S3OpList, port.S3OpDeleteObjects:
 		return nil
 	case port.S3OpGet, port.S3OpHead, port.S3OpPut, port.S3OpDelete,
 		port.S3OpCreateMultipartUpload, port.S3OpUploadPart,

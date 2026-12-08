@@ -194,6 +194,12 @@ func (a *API) handleList(w http.ResponseWriter, r *http.Request, sc *scope, buck
 }
 
 func (a *API) writeXML(w http.ResponseWriter, r *http.Request, op string, v any) {
+	a.writeXMLResult(w, r, op, "ok", v)
+}
+
+// writeXMLResult lets a handler that can succeed per item report that outcome
+// instead of a blanket "ok" (DeleteObjects, where some keys may fail).
+func (a *API) writeXMLResult(w http.ResponseWriter, r *http.Request, op, result string, v any) {
 	body, err := xml.Marshal(v)
 	if err != nil {
 		a.metric(op, "error")
@@ -205,5 +211,6 @@ func (a *API) writeXML(w http.ResponseWriter, r *http.Request, op string, v any)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(xml.Header))
 	_, _ = w.Write(body)
-	a.metric(op, "ok")
+
+	a.metric(op, result)
 }

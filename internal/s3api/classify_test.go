@@ -59,6 +59,13 @@ func TestClassify(t *testing.T) {
 		{name: "complete multipart", method: http.MethodPost, bucket: testClassifyBucket, key: testClassifyKey, rawQuery: testClassifyUpload, wantOp: port.S3OpCompleteMultipartUpload, wantOK: true},
 		{name: "post without multipart params is recognised", method: http.MethodPost, bucket: testClassifyBucket, key: testClassifyKey, wantOp: port.S3OpUnknown, wantReject: s3err.NotImplemented, wantOK: true},
 		{name: "post bucket only", method: http.MethodPost, bucket: testClassifyBucket, wantOp: port.S3OpUnknown, wantOK: false},
+
+		// DeleteObjects is the one bucket-level POST: the keys are in the body.
+		// It used to fall into "post bucket only" above and answer 405, which
+		// made every multi-key delete (WAL-G retention) impossible.
+		{name: "delete objects", method: http.MethodPost, bucket: testClassifyBucket, rawQuery: "delete", wantOp: port.S3OpDeleteObjects, wantOK: true},
+		{name: "delete objects with x-id", method: http.MethodPost, bucket: testClassifyBucket, rawQuery: "delete&x-id=DeleteObjects", wantOp: port.S3OpDeleteObjects, wantOK: true},
+		{name: "post bucket with unrelated query", method: http.MethodPost, bucket: testClassifyBucket, rawQuery: "restore", wantOp: port.S3OpUnknown, wantOK: false},
 		{name: "upload part", method: http.MethodPut, bucket: testClassifyBucket, key: testClassifyKey, rawQuery: "partNumber=1&uploadId=X", wantOp: port.S3OpUploadPart, wantOK: true},
 		{name: "put with uploadId but no partNumber is a put", method: http.MethodPut, bucket: testClassifyBucket, key: testClassifyKey, rawQuery: testClassifyUpload, wantOp: port.S3OpPut, wantOK: true},
 		{name: "put with partNumber but no uploadId is a put", method: http.MethodPut, bucket: testClassifyBucket, key: testClassifyKey, rawQuery: "partNumber=1", wantOp: port.S3OpPut, wantOK: true},
